@@ -259,7 +259,7 @@ describe('@ffmpeg-ui/core — Command Planner Bug Fixes', () => {
     expect(plan.args[fcIdx + 1]).toContain('format=rgba,colorchannelmixer=aa=0');
   });
 
-  it('honors vol: 0 (mute) in both convert and audio modes', () => {
+  it('honors vol: 0 (mute) and supports linear volume up to 10.0 (+20 dB) in convert and audio modes', () => {
     const convertPlan = planFFmpegJob({ ...BASE_CONVERT, vol: 0 });
     expect(convertPlan.errors).toEqual([]);
     expect(convertPlan.args).toContain('-filter:a');
@@ -276,6 +276,18 @@ describe('@ffmpeg-ui/core — Command Planner Bug Fixes', () => {
     expect(audioPlan.errors).toEqual([]);
     expect(audioPlan.args).toContain('libmp3lame');
     expect(audioPlan.args).toContain('volume=0.00');
+
+    const boostPlan = planFFmpegJob({ ...BASE_CONVERT, vol: 10.0 });
+    expect(boostPlan.errors).toEqual([]);
+    expect(boostPlan.args).toContain('volume=10.00');
+
+    const cutPlan = planFFmpegJob({ ...BASE_CONVERT, vol: 0.1 });
+    expect(cutPlan.errors).toEqual([]);
+    expect(cutPlan.args).toContain('volume=0.10');
+
+    const clampedHighPlan = planFFmpegJob({ ...BASE_CONVERT, vol: 15.0 });
+    expect(clampedHighPlan.errors).toEqual([]);
+    expect(clampedHighPlan.args).toContain('volume=10.00');
   });
 
   it('builds single-pass palettegen GIF command for both mode="gif" and fmt="gif"', () => {

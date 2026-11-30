@@ -694,7 +694,7 @@ def _validate_audio_params(
         if ac == "libmp3lame" and ch > 2:
             raise ValidationError("libmp3lame supports at most 2 channels")
 
-    vol = _parse_float(options.get("vol"), default=1.0, min_val=0.0, max_val=5.0, name="vol")
+    vol = _parse_float(options.get("vol"), default=1.0, min_val=0.0, max_val=10.0, name="vol")
     norm = _parse_bool(options.get("norm"))
 
     af: list[str] = []

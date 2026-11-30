@@ -603,9 +603,10 @@ fn build_audio_filters(opts: &EncodeOptions) -> Result<Vec<String>, String> {
     let mut af = Vec::new();
 
     // Volume: explicitly honor vol == 0.0 (mute)! Only skip when None or ~1.0.
+    // Upper bound 10.0 corresponds to +20 dB (10^(20/20)).
     if let Some(vol) = opts.vol {
-        if !vol.is_finite() || !(0.0..=5.0).contains(&vol) {
-            return Err(format!("vol must be between 0.0 and 5.0 (got {vol})"));
+        if !vol.is_finite() || !(0.0..=10.0).contains(&vol) {
+            return Err(format!("vol must be between 0.0 and 10.0 (got {vol})"));
         }
         if (vol - 1.0).abs() >= 1e-6 {
             af.push(format!("volume={vol:.2}"));
@@ -1758,6 +1759,35 @@ mod tests {
             af.contains("atempo=0.5,atempo=0.5"),
             "0.25x must chain atempo: {af}"
         );
+
+        // +20 dB linear gain (10.0) is valid; values above 10.0 are rejected
+        let req_vol_max = ConvertRequest {
+            job_id: "job_vol_max".into(),
+            input_path: input.to_string_lossy().to_string(),
+            output_dir: dir.to_string_lossy().to_string(),
+            options: EncodeOptions {
+                mode: Some("convert".into()),
+                fmt: Some("mp4".into()),
+                vol: Some(10.0),
+                ..Default::default()
+            },
+        };
+        let plan_vol_max = build_convert_plan(&req_vol_max).expect("vol=10.0 (+20 dB) should succeed");
+        let af_max_idx = plan_vol_max.args.iter().position(|a| a == "-filter:a").unwrap();
+        assert!(plan_vol_max.args[af_max_idx + 1].contains("volume=10.00"));
+
+        let req_vol_too_high = ConvertRequest {
+            job_id: "job_vol_too_high".into(),
+            input_path: input.to_string_lossy().to_string(),
+            output_dir: dir.to_string_lossy().to_string(),
+            options: EncodeOptions {
+                mode: Some("convert".into()),
+                fmt: Some("mp4".into()),
+                vol: Some(10.1),
+                ..Default::default()
+            },
+        };
+        assert!(build_convert_plan(&req_vol_too_high).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

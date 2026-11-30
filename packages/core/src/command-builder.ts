@@ -192,7 +192,7 @@ export function tokenizeCustomArgs(raw?: string): string[] {
 function buildAudioFilterChain(opts: CommandOptions): string[] {
   const af: string[] = [];
   if (opts.vol !== undefined && opts.vol !== 1.0) {
-    const clampedVol = Math.max(0, opts.vol);
+    const clampedVol = Math.min(10, Math.max(0, opts.vol));
     af.push(`volume=${clampedVol.toFixed(2)}`);
   }
   if (opts.norm) {

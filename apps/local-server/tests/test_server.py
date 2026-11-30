@@ -376,6 +376,8 @@ def test_command_builder_rejects_injection_and_invalid_options(
         {"mode": "convert", "fmt": "mp4", "ts_start": "00:00:05", "ts_end": "00:00:02"},
         {"mode": "convert", "fmt": "mp4", "vc": "copy", "gray": True},
         {"mode": "audio", "fmt": "mp3", "ac": "copy", "vol": 0.5},
+        {"mode": "convert", "fmt": "mp4", "vol": 10.1},
+        {"mode": "convert", "fmt": "mp4", "vol": -0.1},
     ]
     for opts in bad_cases:
         with pytest.raises(server.ValidationError):
@@ -418,6 +420,16 @@ def test_command_builder_fixes_hwaccel_atempo_vol_trim_gif_thumb_and_seconds(
     af_val = cmd_slow[cmd_slow.index("-filter:a") + 1]
     assert "volume=0.00" in af_val
     assert "atempo=0.5,atempo=0.5" in af_val
+
+    # +20 dB linear gain (10.0) accepted
+    cmd_boost, _, _, _ = server.build_ffmpeg_command(
+        in_path,
+        out_dir,
+        jid,
+        {"mode": "audio", "fmt": "mp3", "vol": 10.0},
+    )
+    af_boost = cmd_boost[cmd_boost.index("-filter:a") + 1]
+    assert "volume=10.00" in af_boost
 
     cmd_fast, _, _, _ = server.build_ffmpeg_command(
         in_path, out_dir, jid, {"mode": "audio", "fmt": "mp3", "speed": 4.0}
