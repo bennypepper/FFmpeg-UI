@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg-ui-desktop"
-version = "2.0.0"
+version = "2.1.0"
 description = "Cross-platform native desktop media converter powered by FFmpeg and Tauri v2"
 authors = ["Benny Pepper"]
 license = "MIT"
