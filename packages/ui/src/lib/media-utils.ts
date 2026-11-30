@@ -1,16 +1,26 @@
 import type { MediaInfo, MediaItem } from '../types';
 
 export const RE_VIDEO = /\.(mp4|mkv|mov|avi|webm|flv|wmv|m4v|ts|3gp|ogv|gif|mpg|mpeg)$/i;
-export const RE_AUDIO = /\.(mp3|wav|ogg|flac|m4a|aac|opus|wma|aiff|ac3)$/i;
-const RE_LOSSLESS_EXT = /\.(wav|flac|aiff|alac|pcm)$/i;
+export const RE_AUDIO = /\.(mp3|wav|ogg|oga|flac|m4a|aac|opus|wma|aiff|aif|alac|ape|wv|mka|ac3)$/i;
+const RE_LOSSLESS_EXT = /\.(wav|flac|aiff|aif|alac|ape|wv|pcm)$/i;
 const RE_LOSSLESS_CODEC = /(pcm|flac|alac)/i;
+const RE_COVER_ART_CODEC = /^(mjpeg|png|bmp|webp|gif|jpeg2000|tiff)$/i;
 
 export type DetectedMediaType = 'video' | 'audio';
 
+function isCoverArtVideoStream(probe?: MediaInfo | null): boolean {
+  if (!probe?.video_codec || !probe.audio_codec) return false;
+  if (!RE_COVER_ART_CODEC.test(probe.video_codec.trim())) return false;
+  const fps = probe.fps;
+  return fps === undefined || !Number.isFinite(fps) || fps <= 0 || fps >= 1000;
+}
+
 export function detectMediaType(item: Pick<MediaItem, 'name' | 'probe'>): DetectedMediaType {
-  if (item.probe?.video_codec) return 'video';
-  if (item.probe?.audio_codec && !item.probe.video_codec && !RE_VIDEO.test(item.name)) return 'audio';
+  // Known audio-only containers (e.g. .opus, .mp3, .flac, .m4a) often carry embedded
+  // MJPEG/PNG cover art streams; classify them as audio before inspecting video_codec.
   if (RE_AUDIO.test(item.name)) return 'audio';
+  if (item.probe?.video_codec && !isCoverArtVideoStream(item.probe)) return 'video';
+  if (item.probe?.audio_codec && !RE_VIDEO.test(item.name)) return 'audio';
   return 'video';
 }
 
@@ -142,7 +152,7 @@ export function buildSourceSummary(
   mediaInfo?: MediaInfo | null,
 ): string {
   const probe = item.probe ?? mediaInfo;
-  const type = detectMediaType(item);
+  const type = detectMediaType({ name: item.name, probe });
   const parts: string[] = [type === 'audio' ? 'Audio' : 'Video'];
 
   const dur = getItemDurationSec(item, mediaInfo);

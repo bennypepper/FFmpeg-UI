@@ -432,42 +432,46 @@ def _parse_progress(line: str) -> dict[str, str]:
     return out
 
 
-def _probe(path: Path) -> dict[str, Any] | None:
-    cmd = [
-        "ffprobe",
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        "-protocol_whitelist",
-        "file",
-        "--",
-        str(path),
-    ]
-    try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-            **_popen_kwargs(),
-        )
-        if res.returncode != 0:
-            return None
-        data = json.loads(res.stdout)
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as err:
-        logger.warning("ffprobe failed for %s: %s", path.name, err)
-        return None
+_COVER_ART_CODECS: frozenset[str] = frozenset({"mjpeg", "png", "bmp", "webp", "gif"})
 
+
+def _is_cover_art_stream(stream: dict[str, Any], *, has_audio: bool) -> bool:
+    """Return True for embedded album cover art streams (e.g. MJPEG attached_pic in .opus/.mp3)."""
+    disposition = stream.get("disposition")
+    if isinstance(disposition, dict):
+        attached = disposition.get("attached_pic")
+        if attached in (1, True, "1"):
+            return True
+
+    if has_audio:
+        codec = str(stream.get("codec_name") or "").strip().lower()
+        avg_rate = str(stream.get("avg_frame_rate") or "").strip()
+        if codec in _COVER_ART_CODECS and avg_rate in {"", "0", "0/0", "0/1"}:
+            return True
+
+    return False
+
+
+def _parse_ffprobe_output(data: dict[str, Any]) -> dict[str, Any]:
     fmt = data.get("format", {})
     streams = data.get("streams", [])
-    vs = next((s for s in streams if s.get("codec_type") == "video"), None)
-    as_ = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not isinstance(fmt, dict):
+        fmt = {}
+    if not isinstance(streams, list):
+        streams = []
+
+    as_ = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), None)
+    has_audio = as_ is not None
+    vs = next(
+        (
+            s
+            for s in streams
+            if isinstance(s, dict)
+            and s.get("codec_type") == "video"
+            and not _is_cover_art_stream(s, has_audio=has_audio)
+        ),
+        None,
+    )
 
     try:
         duration = float(fmt.get("duration", 0) or 0)
@@ -503,6 +507,41 @@ def _probe(path: Path) -> dict[str, Any] | None:
         info["channels"] = int(as_.get("channels", 2) or 2)
         info["sample_rate"] = str(as_.get("sample_rate", "44100"))
     return info
+
+
+def _probe(path: Path) -> dict[str, Any] | None:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-protocol_whitelist",
+        "file",
+        "--",
+        str(path),
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+            **_popen_kwargs(),
+        )
+        if res.returncode != 0:
+            return None
+        data = json.loads(res.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as err:
+        logger.warning("ffprobe failed for %s: %s", path.name, err)
+        return None
+
+    return _parse_ffprobe_output(data)
 
 
 def _check_capabilities() -> dict[str, Any]:

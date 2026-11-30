@@ -718,3 +718,76 @@ def test_cancel_targets_only_specified_job(
     assert client.get(f"/job/{jid_a}", headers=auth_headers).get_json()["status"] == "cancelled"
     assert client.get(f"/job/{jid_b}", headers=auth_headers).get_json()["status"] == "processing"
 
+
+def test_parse_ffprobe_ignores_attached_pic_cover_art_on_audio() -> None:
+    opus_with_cover = {
+        "format": {"duration": "216.4", "size": "6150000", "bit_rate": "228000"},
+        "streams": [
+            {
+                "codec_type": "audio",
+                "codec_name": "opus",
+                "channels": 2,
+                "sample_rate": "48000",
+            },
+            {
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "width": 2000,
+                "height": 2000,
+                "r_frame_rate": "90000/1",
+                "avg_frame_rate": "0/0",
+                "disposition": {"attached_pic": 1},
+            },
+        ],
+    }
+    parsed = server._parse_ffprobe_output(opus_with_cover)
+    assert parsed.get("video_codec") is None
+    assert "width" not in parsed
+    assert "fps" not in parsed
+    assert parsed["audio_codec"] == "opus"
+    assert parsed["channels"] == 2
+    assert parsed["sample_rate"] == "48000"
+
+    # Still-image cover art without explicit attached_pic flag when audio is present
+    mp3_with_still_cover = {
+        "format": {"duration": "180.0", "size": "4200000", "bit_rate": "192000"},
+        "streams": [
+            {"codec_type": "audio", "codec_name": "mp3", "channels": 2, "sample_rate": "44100"},
+            {
+                "codec_type": "video",
+                "codec_name": "png",
+                "width": 1000,
+                "height": 1000,
+                "r_frame_rate": "90000/1",
+                "avg_frame_rate": "0/0",
+            },
+        ],
+    }
+    parsed_mp3 = server._parse_ffprobe_output(mp3_with_still_cover)
+    assert parsed_mp3.get("video_codec") is None
+    assert parsed_mp3["audio_codec"] == "mp3"
+
+    # Real video stream with audio is preserved
+    real_mp4 = {
+        "format": {"duration": "24.0", "size": "20800000", "bit_rate": "6900000"},
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1080,
+                "height": 1920,
+                "r_frame_rate": "30/1",
+                "avg_frame_rate": "30/1",
+                "disposition": {"attached_pic": 0},
+            },
+            {"codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+        ],
+    }
+    parsed_mp4 = server._parse_ffprobe_output(real_mp4)
+    assert parsed_mp4["video_codec"] == "h264"
+    assert parsed_mp4["width"] == 1080
+    assert parsed_mp4["height"] == 1920
+    assert parsed_mp4["fps"] == 30.0
+    assert parsed_mp4["audio_codec"] == "aac"
+
+
