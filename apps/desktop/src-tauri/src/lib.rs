@@ -8,7 +8,7 @@ pub mod progress;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, RunEvent,
+    Manager, RunEvent, Theme,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -63,6 +63,11 @@ pub fn run() {
                     }
                 });
 
+            if let Some(window) = app.get_webview_window("main") {
+                let is_dark = matches!(window.theme(), Ok(Theme::Dark));
+                commands::apply_window_appearance(&window, is_dark, false);
+            }
+
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
                 let _tray = tray_builder.build(app)?;
@@ -78,7 +83,8 @@ pub fn run() {
             commands::probe_file,
             commands::start_convert,
             commands::cancel_job,
-            commands::download_ffmpeg
+            commands::download_ffmpeg,
+            commands::set_window_appearance
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

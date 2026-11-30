@@ -11,7 +11,11 @@ use std::fs;
 use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(target_os = "windows")]
+use tauri::window::Color;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use tauri::window::{Effect, EffectsBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, Theme, WebviewWindow};
 
 /// Returned by `get_capabilities`.
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +95,68 @@ pub async fn allow_asset_file(app: AppHandle, path: String) -> Result<String, St
     .map_err(|e| format!("Failed to register asset file: {e}"))?
 }
 
+fn is_cover_art_stream(stream: &serde_json::Value, has_audio: bool) -> bool {
+    if stream
+        .get("disposition")
+        .and_then(|d| d.get("attached_pic"))
+        .map(|v| v == 1 || v == true || v.as_str() == Some("1"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    if has_audio {
+        let codec = stream
+            .get("codec_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_still_codec = matches!(codec.as_str(), "mjpeg" | "png" | "bmp" | "webp" | "gif");
+        if is_still_codec {
+            let avg_rate = stream
+                .get("avg_frame_rate")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if matches!(avg_rate, "" | "0" | "0/0" | "0/1") {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Filters embedded album cover-art streams (`attached_pic: 1` or 0-fps still image streams
+/// alongside audio) out of `ffprobe`'s JSON `streams` array so audio files with cover art
+/// are not misclassified as video files.
+pub fn strip_cover_art_streams(raw_json: &str) -> String {
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return raw_json.to_string();
+    };
+
+    if let Some(streams) = root.get_mut("streams").and_then(|v| v.as_array_mut()) {
+        let has_audio = streams.iter().any(|s| {
+            s.get("codec_type")
+                .and_then(|v| v.as_str())
+                .map(|t| t == "audio")
+                .unwrap_or(false)
+        });
+
+        streams.retain(|s| {
+            let is_video = s
+                .get("codec_type")
+                .and_then(|v| v.as_str())
+                .map(|t| t == "video")
+                .unwrap_or(false);
+            !(is_video && is_cover_art_stream(s, has_audio))
+        });
+    }
+
+    serde_json::to_string(&root).unwrap_or_else(|_| raw_json.to_string())
+}
+
 /// Validates a local media file, grants per-file `asset://` preview access, and runs `ffprobe`
 /// safely with `-protocol_whitelist file` and `--` delimiter.
 #[tauri::command]
@@ -123,7 +189,8 @@ pub async fn probe_file(app: AppHandle, path: String) -> Result<String, String> 
             .map_err(|e| format!("ffprobe failed to spawn: {e}"))?;
 
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            let raw = String::from_utf8_lossy(&output.stdout);
+            Ok(strip_cover_art_streams(&raw))
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             if stderr.is_empty() {
@@ -377,4 +444,123 @@ pub async fn download_ffmpeg(
     tokio::task::spawn_blocking(move || install_verified_ffmpeg_blocking(&app_clone))
         .await
         .map_err(|e| format!("FFmpeg download task failed: {e}"))?
+}
+
+/// Applies native OS window theme and cross-platform translucent backdrop effects:
+/// - Windows 10 (1809+) & 11: Acrylic with Blur fallback and theme-matched low-alpha tint.
+/// - macOS: HudWindow vibrancy.
+/// - Linux: Transparent window canvas via CSS (no-op on `set_effects`).
+///
+/// When `solid` is `true`, clears backdrop effects for solid/reduced-transparency mode.
+pub fn apply_window_appearance(window: &WebviewWindow, is_dark: bool, solid: bool) {
+    let native_theme = if is_dark { Theme::Dark } else { Theme::Light };
+    let _ = window.set_theme(Some(native_theme));
+
+    #[cfg(target_os = "windows")]
+    {
+        if solid {
+            let _ = window.set_effects(None);
+        } else {
+            let tint = if is_dark {
+                Color(20, 22, 26, 145)
+            } else {
+                Color(246, 247, 250, 120)
+            };
+            let effects = EffectsBuilder::new()
+                .effects([Effect::Acrylic, Effect::Blur])
+                .color(tint)
+                .build();
+            let _ = window.set_effects(effects);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if solid {
+            let _ = window.set_effects(None);
+        } else {
+            let effects = EffectsBuilder::new().effect(Effect::HudWindow).build();
+            let _ = window.set_effects(effects);
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = solid;
+    }
+}
+
+/// Syncs native window theme and backdrop translucency with the UI theme and Reduce Transparency toggle.
+#[tauri::command]
+pub fn set_window_appearance(window: WebviewWindow, theme: String, solid: bool) -> Result<(), String> {
+    let is_dark = theme.eq_ignore_ascii_case("dark");
+    apply_window_appearance(&window, is_dark, solid);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_cover_art_streams_removes_attached_pic_and_still_cover_art() {
+        let opus_json = r#"{
+            "format": { "duration": "216.4", "size": "6150000" },
+            "streams": [
+                { "codec_type": "audio", "codec_name": "opus", "channels": 2, "sample_rate": "48000" },
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 2000,
+                    "height": 2000,
+                    "r_frame_rate": "90000/1",
+                    "avg_frame_rate": "0/0",
+                    "disposition": { "attached_pic": 1 }
+                }
+            ]
+        }"#;
+
+        let filtered: serde_json::Value =
+            serde_json::from_str(&strip_cover_art_streams(opus_json)).unwrap();
+        let streams = filtered["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0]["codec_type"], "audio");
+        assert_eq!(streams[0]["codec_name"], "opus");
+
+        // Still image cover art without explicit attached_pic flag when audio is present
+        let mp3_json = r#"{
+            "streams": [
+                { "codec_type": "audio", "codec_name": "mp3" },
+                { "codec_type": "video", "codec_name": "png", "avg_frame_rate": "0/0" }
+            ]
+        }"#;
+        let mp3_filtered: serde_json::Value =
+            serde_json::from_str(&strip_cover_art_streams(mp3_json)).unwrap();
+        assert_eq!(mp3_filtered["streams"].as_array().unwrap().len(), 1);
+        assert_eq!(mp3_filtered["streams"][0]["codec_name"], "mp3");
+    }
+
+    #[test]
+    fn strip_cover_art_streams_preserves_real_video_streams() {
+        let mp4_json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1080,
+                    "height": 1920,
+                    "r_frame_rate": "30/1",
+                    "avg_frame_rate": "30/1",
+                    "disposition": { "attached_pic": 0 }
+                },
+                { "codec_type": "audio", "codec_name": "aac" }
+            ]
+        }"#;
+        let filtered: serde_json::Value =
+            serde_json::from_str(&strip_cover_art_streams(mp4_json)).unwrap();
+        let streams = filtered["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0]["codec_name"], "h264");
+        assert_eq!(streams[1]["codec_name"], "aac");
+    }
 }

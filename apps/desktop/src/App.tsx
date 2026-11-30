@@ -79,8 +79,12 @@ interface FfprobeStream {
   width?: number;
   height?: number;
   r_frame_rate?: string;
+  avg_frame_rate?: string;
   sample_rate?: string;
   channels?: number;
+  disposition?: {
+    attached_pic?: number | boolean;
+  };
 }
 
 interface FfprobeFormat {
@@ -177,8 +181,20 @@ async function probeMedia(path: string): Promise<ProbeOutcome> {
   const bitRate = toFiniteNumber(format.bit_rate);
   if (bitRate !== undefined) merged.bitrate_kbps = Math.round(bitRate / 1000);
 
-  const vStream = streams.find(s => s.codec_type === 'video');
   const aStream = streams.find(s => s.codec_type === 'audio');
+  const hasAudio = aStream !== undefined;
+  const vStream = streams.find(s => {
+    if (s.codec_type !== 'video') return false;
+    if (s.disposition?.attached_pic === 1 || s.disposition?.attached_pic === true) return false;
+    if (hasAudio) {
+      const codec = (s.codec_name ?? '').toLowerCase();
+      const avg = (s.avg_frame_rate ?? '').trim();
+      if (['mjpeg', 'png', 'bmp', 'webp', 'gif'].includes(codec) && ['', '0', '0/0', '0/1'].includes(avg)) {
+        return false;
+      }
+    }
+    return true;
+  });
   if (vStream) {
     merged.video_codec = vStream.codec_name;
     merged.width = vStream.width;
@@ -288,6 +304,17 @@ export default function App() {
       // storage unavailable
     }
   }, [reduceTransparency]);
+
+  // Sync native OS window theme and translucent backdrop effect (Windows Acrylic/Blur, macOS HudWindow).
+  useEffect(() => {
+    document.documentElement.dataset.windowTranslucent = 'true';
+    void invoke('set_window_appearance', {
+      theme,
+      solid: reduceTransparency,
+    }).catch(() => {
+      // Ignore outside Tauri runtime (e.g. plain browser preview)
+    });
+  }, [theme, reduceTransparency]);
 
   const toggleTheme = useCallback(() => {
     setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));

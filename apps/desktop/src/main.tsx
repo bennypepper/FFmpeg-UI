@@ -3,7 +3,8 @@ import ReactDOM from 'react-dom/client';
 import './index.css';
 import App from './App.tsx';
 
-// Apply stored or system theme and glass preference synchronously before first paint (CSP-safe).
+// Mark native translucent window mode and apply stored/system theme synchronously before first paint.
+document.documentElement.dataset.windowTranslucent = 'true';
 try {
   const savedTheme = window.localStorage.getItem('ffmpeg-ui-theme');
   const theme =
