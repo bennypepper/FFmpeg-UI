@@ -1,6 +1,6 @@
 <p align="center">
-  <img src="docs/screenshots/wasm.png" alt="FFmpeg UI — WebAssembly" width="49%" />
-  <img src="docs/screenshots/desktop.png" alt="FFmpeg UI — Desktop Native" width="49%" />
+  <img src="docs/screenshots/wasm.png" alt="FFmpeg UI (WebAssembly)" width="49%" />
+  <img src="docs/screenshots/desktop.png" alt="FFmpeg UI (Desktop Native)" width="49%" />
 </p>
 
 <h1 align="center">FFmpeg UI</h1>
@@ -137,8 +137,8 @@ You can also start it from the repo root with `npm start --workspace=local-serve
                         ▼
                packages/ui
          Shared React components
-         (MediaEditor, SettingsModal,
-          TerminalOutput, AboutModal...)
+         (MediaEditor, QueuePanel,
+          InspectorPanel, ActionBar...)
 ```
 
 `@ffmpeg-ui/core` is a framework-agnostic TypeScript package with no runtime dependencies. It validates options against per-platform capabilities (for example, it rejects `libx265` for the WASM target) and returns FFmpeg argument arrays. `@ffmpeg-ui/ui` is a React component library styled with plain CSS. Each platform app (`desktop`, `wasm-web`, `local-server-web`) consumes both packages and handles its own backend.
