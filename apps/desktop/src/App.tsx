@@ -10,11 +10,18 @@ import {
   requestPermission,
   sendNotification,
 } from '@tauri-apps/plugin-notification';
-import { MediaEditor, AboutModal } from '@ffmpeg-ui/ui';
-import type { BatchExecutionItem, BatchStatus, MediaInfo, MediaItem, ProgressInfo } from '@ffmpeg-ui/ui';
+import { MediaEditor } from '@ffmpeg-ui/ui';
+import type {
+  BatchExecutionItem,
+  BatchStatus,
+  EngineState,
+  MediaInfo,
+  MediaItem,
+  ProgressInfo,
+} from '@ffmpeg-ui/ui';
 import type { CommandOptions } from '@ffmpeg-ui/core';
 
-// ── IPC contract (mirrors apps/desktop/src-tauri) ──────────────────────────
+// IPC contract (mirrors apps/desktop/src-tauri)
 
 interface Capabilities {
   has_ffmpeg: boolean;
@@ -64,7 +71,7 @@ interface ConvertRequest {
   options: CommandOptions;
 }
 
-// ── ffprobe JSON ───────────────────────────────────────────────────────────
+// ffprobe JSON
 
 interface FfprobeStream {
   codec_type?: string;
@@ -88,9 +95,15 @@ interface FfprobeResult {
   streams?: FfprobeStream[];
 }
 
-// ── Constants & helpers ────────────────────────────────────────────────────
+interface ProbeOutcome {
+  info: MediaInfo;
+  sizeBytes?: number;
+}
+
+// Constants & helpers
 
 const THEME_STORAGE_KEY = 'ffmpeg-ui-theme';
+const GLASS_STORAGE_KEY = 'ffmpeg-ui-glass';
 const MAX_LOG_LINES = 200;
 const MEDIA_EXTENSIONS = [
   'mp4', 'mkv', 'mov', 'avi', 'webm', 'm4v', 'flv', 'wmv', 'ts', 'mpg', 'mpeg', '3gp',
@@ -117,19 +130,30 @@ function makeJobId(): string {
   return `job_${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
-function readStoredTheme(): 'dark' | 'light' {
+function readInitialTheme(): 'dark' | 'light' {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'dark' || saved === 'light') return saved;
   } catch {
     // storage unavailable
   }
-  return 'dark';
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function readInitialReduceTransparency(): boolean {
+  try {
+    return window.localStorage.getItem(GLASS_STORAGE_KEY) === 'solid';
+  } catch {
+    return false;
+  }
 }
 
 function toPersistable(opts: CommandOptions): CommandOptions {
   const copy: CommandOptions = { ...opts };
-  delete copy.input; // transient, per-file
+  delete copy.input;
   delete copy.output;
   return copy;
 }
@@ -139,7 +163,7 @@ function toFiniteNumber(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-async function probeMedia(path: string): Promise<MediaInfo> {
+async function probeMedia(path: string): Promise<ProbeOutcome> {
   const raw = await invoke<string>('probe_file', { path });
   const info = JSON.parse(raw) as FfprobeResult;
   const format = info.format ?? {};
@@ -169,7 +193,7 @@ async function probeMedia(path: string): Promise<MediaInfo> {
     merged.sample_rate = aStream.sample_rate;
     merged.channels = aStream.channels;
   }
-  return merged;
+  return { info: merged, sizeBytes };
 }
 
 async function notify(body: string): Promise<void> {
@@ -186,8 +210,12 @@ function openExternalUrl(url: string): void {
   void invoke('plugin:opener|open_url', { url }).catch(console.error);
 }
 
+async function revealInFolder(paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  await invoke('plugin:opener|reveal_item_in_dir', { paths });
+}
+
 export default function App() {
-  const [aboutOpen, setAboutOpen] = useState(false);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [queue, setQueue] = useState<MediaItem[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
@@ -198,17 +226,28 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [batchStatus, setBatchStatus] = useState<BatchStatus | null>(null);
   const [store, setStore] = useState<Store | null>(null);
+  const [outputDir, setOutputDir] = useState<string | null>(null);
   const [isDownloadingEngine, setIsDownloadingEngine] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressPayload | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [theme, setTheme] = useState<'dark' | 'light'>(readStoredTheme);
+  const [theme, setTheme] = useState<'dark' | 'light'>(readInitialTheme);
+  const [reduceTransparency, setReduceTransparency] = useState<boolean>(readInitialReduceTransparency);
+  const [isExternalDragOver, setIsExternalDragOver] = useState(false);
+  const [toastMessage, setToastMessage] = useState<{ id: number; text: string } | null>(null);
 
   const currentJobIdRef = useRef<string | null>(null);
+  const activeJobItemIdRef = useRef<string | null>(null);
+  const queueRef = useRef<MediaItem[]>(queue);
   const cancelledRef = useRef(false);
   const isProcessingRef = useRef(false);
   const activeDurationRef = useRef<number | undefined>(undefined);
   const storeLoadedRef = useRef(false);
-  const probeRequestRef = useRef(0);
+  const probingIdsRef = useRef<Set<string>>(new Set());
+  const toastCounterRef = useRef(0);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
 
   const [options, setOptions] = useState<CommandOptions>({
     mode: 'convert',
@@ -222,9 +261,14 @@ export default function App() {
     setTerminalLogs(prev => [...prev.slice(-(MAX_LOG_LINES - 1)), line]);
   }, []);
 
-  // Theme: controlled here, persisted to localStorage.
+  const showToast = useCallback((text: string) => {
+    toastCounterRef.current += 1;
+    setToastMessage({ id: toastCounterRef.current, text });
+  }, []);
+
+  // Theme and glass preference synced to documentElement + localStorage.
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.dataset.theme = theme;
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
@@ -232,14 +276,59 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    if (reduceTransparency) {
+      document.documentElement.dataset.glass = 'solid';
+    } else {
+      delete document.documentElement.dataset.glass;
+    }
+    try {
+      window.localStorage.setItem(GLASS_STORAGE_KEY, reduceTransparency ? 'solid' : 'glass');
+    } catch {
+      // storage unavailable
+    }
+  }, [reduceTransparency]);
+
   const toggleTheme = useCallback(() => {
     setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  // Register OS-dropped / dialog-picked paths with the asset scope and enqueue them.
+  // Probe newly enqueued items in background so every queue row has duration and size immediately.
+  const probeItemsInBackground = useCallback(
+    async (items: Array<{ id: string; name: string; path: string }>) => {
+      for (const item of items) {
+        if (probingIdsRef.current.has(item.id)) continue;
+        probingIdsRef.current.add(item.id);
+        try {
+          const { info, sizeBytes } = await probeMedia(item.path);
+          setQueue(old =>
+            old.map(q =>
+              q.id === item.id
+                ? {
+                    ...q,
+                    probe: info,
+                    sizeBytes: sizeBytes ?? q.sizeBytes,
+                  }
+                : q,
+            ),
+          );
+        } catch (err) {
+          appendLog(`[Warning] ffprobe failed for ${item.name}: ${errorText(err)}`);
+          setQueue(old => old.map(q => (q.id === item.id ? { ...q, probe: {} } : q)));
+        } finally {
+          probingIdsRef.current.delete(item.id);
+        }
+      }
+    },
+    [appendLog],
+  );
+
+  // Register OS-dropped / dialog-picked paths with the asset scope, enqueue, and probe them.
   const addPaths = useCallback(
     async (paths: string[]) => {
       const newItems: MediaItem[] = [];
+      const toProbe: Array<{ id: string; name: string; path: string }> = [];
+
       for (const rawPath of paths) {
         if (!MEDIA_EXTENSIONS.includes(extensionOf(rawPath))) {
           appendLog(`[Warning] Skipped unsupported file: ${baseName(rawPath)}`);
@@ -247,12 +336,18 @@ export default function App() {
         }
         try {
           const canonical = await invoke<string>('allow_asset_file', { path: rawPath });
+          const id = crypto.randomUUID();
+          const name = baseName(canonical);
           newItems.push({
-            id: crypto.randomUUID(),
-            name: baseName(canonical),
+            id,
+            name,
             path: canonical,
             previewUrl: convertFileSrc(canonical),
+            status: 'queued',
+            progress: 0,
+            error: null,
           });
+          toProbe.push({ id, name, path: canonical });
         } catch (err) {
           appendLog(`[Error] Cannot add ${baseName(rawPath)}: ${errorText(err)}`);
         }
@@ -260,9 +355,21 @@ export default function App() {
       if (newItems.length === 0) return;
       setQueue(old => [...old, ...newItems]);
       setActiveFileId(prev => prev ?? newItems[0].id);
+      setIsDone(false);
+      void probeItemsInBackground(toProbe);
     },
-    [appendLog],
+    [appendLog, probeItemsInBackground],
   );
+
+  const loadCapabilities = useCallback(async () => {
+    try {
+      const res = await invoke<Capabilities>('get_capabilities');
+      setCapabilities(res);
+      appendLog(`[System] ${res.version}`);
+    } catch (err) {
+      appendLog(`[Error] ${errorText(err)}`);
+    }
+  }, [appendLog]);
 
   // Settings store + capabilities (once).
   useEffect(() => {
@@ -271,10 +378,14 @@ export default function App() {
     Store.load('ffmpeg-settings.json')
       .then(async s => {
         const saved = await s.get<CommandOptions>('options');
+        const savedDir = await s.get<string>('outputDir');
         if (disposed) return;
         if (saved) {
           setOptions(prev => ({ ...prev, ...toPersistable(saved) }));
           appendLog('[System] Loaded settings');
+        }
+        if (typeof savedDir === 'string' && savedDir.trim()) {
+          setOutputDir(savedDir);
         }
         storeLoadedRef.current = true;
         setStore(s);
@@ -306,7 +417,15 @@ export default function App() {
     });
   }, [options, store]);
 
-  // Tauri event listeners + native drag & drop (StrictMode-safe).
+  // Persist chosen output directory.
+  useEffect(() => {
+    if (!store || !storeLoadedRef.current || !outputDir) return;
+    store.set('outputDir', outputDir).catch(err => {
+      console.warn('Could not persist output folder:', err);
+    });
+  }, [outputDir, store]);
+
+  // Tauri event listeners + native drag & drop veil (StrictMode-safe).
   useEffect(() => {
     let disposed = false;
     const unlisteners: UnlistenFn[] = [];
@@ -329,13 +448,19 @@ export default function App() {
         const percent = hasDuration ? Math.min(100, Math.max(0, (time_s / duration) * 100)) : 0;
         const etaSec = hasDuration && speed > 0 ? Math.max(0, (duration - time_s) / speed) : undefined;
         setProgress({ percent, fps, frame, speed, sizeMb: size_kb / 1024, timeSec: time_s, etaSec });
+
+        const itemId = activeJobItemIdRef.current;
+        if (itemId) {
+          setQueue(old =>
+            old.map(q => (q.id === itemId && q.status === 'working' ? { ...q, progress: percent } : q)),
+          );
+        }
       }),
     );
 
     track(
       listen<LogPayload>('log-update', e => {
         if (e.payload.job_id !== currentJobIdRef.current) return;
-        // Informational only: ffmpeg prints "error" lines for recoverable issues too.
         appendLog(`[${e.payload.level}] ${e.payload.message}`);
       }),
     );
@@ -358,7 +483,15 @@ export default function App() {
 
     track(
       getCurrentWebview().onDragDropEvent(event => {
-        if (event.payload.type === 'drop') void addPaths(event.payload.paths);
+        const type = event.payload.type;
+        if (type === 'enter' || type === 'over') {
+          setIsExternalDragOver(true);
+        } else if (type === 'leave') {
+          setIsExternalDragOver(false);
+        } else if (type === 'drop') {
+          setIsExternalDragOver(false);
+          void addPaths(event.payload.paths);
+        }
       }),
     );
 
@@ -368,28 +501,79 @@ export default function App() {
     };
   }, [appendLog, addPaths]);
 
-  // Probe the active item once; cache the result on the queue item.
   const activeItem = queue.find(q => q.id === activeFileId) ?? null;
-  const activeId = activeItem?.id ?? null;
-  const activePath = activeItem?.path ?? null;
-  const activeProbed = activeItem?.probe != null;
-
-  useEffect(() => {
-    if (!activeId || !activePath || activeProbed) return;
-    const requestId = ++probeRequestRef.current;
-    probeMedia(activePath)
-      .then(info => {
-        setQueue(old => old.map(q => (q.id === activeId ? { ...q, probe: info } : q)));
-      })
-      .catch(err => {
-        if (requestId !== probeRequestRef.current) return;
-        appendLog(`[Warning] ffprobe failed: ${errorText(err)}`);
-        // Cache an empty result so a failing file is not re-probed in a loop.
-        setQueue(old => old.map(q => (q.id === activeId ? { ...q, probe: {} } : q)));
-      });
-  }, [activeId, activePath, activeProbed, appendLog]);
-
   const mediaInfo: MediaInfo | null = activeItem?.probe ?? null;
+
+  const handlePickOutputDir = useCallback(async (): Promise<string | null> => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: 'Select Destination Folder',
+        defaultPath: outputDir ?? undefined,
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        setOutputDir(selected);
+        return selected;
+      }
+      return null;
+    } catch (err) {
+      setErrorMessage(`Folder dialog error: ${errorText(err)}`);
+      return null;
+    }
+  }, [outputDir]);
+
+  const handleRemoveItem = useCallback((item: MediaItem) => {
+    setQueue(prev => {
+      const next = prev.filter(q => q.id !== item.id);
+      setActiveFileId(curr => (curr === item.id ? (next[0]?.id ?? null) : curr));
+      return next;
+    });
+  }, []);
+
+  const handleClearDone = useCallback(() => {
+    setQueue(prev => {
+      const remaining = prev.filter(q => q.status !== 'done');
+      setActiveFileId(curr =>
+        curr && remaining.some(q => q.id === curr) ? curr : (remaining[0]?.id ?? null),
+      );
+      return remaining;
+    });
+    setIsDone(false);
+  }, []);
+
+  const handleSaveItem = useCallback(
+    async (item: MediaItem) => {
+      if (!item.outputPath) {
+        setErrorMessage(`Output path for "${item.name}" is unavailable.`);
+        return;
+      }
+      try {
+        await revealInFolder([item.outputPath]);
+      } catch (err) {
+        setErrorMessage(`Could not show file in folder: ${errorText(err)}`);
+      }
+    },
+    [],
+  );
+
+  const handleSaveAll = useCallback(
+    async (doneItems: MediaItem[]) => {
+      const paths = doneItems
+        .map(item => item.outputPath)
+        .filter((p): p is string => typeof p === 'string' && p.length > 0);
+      if (paths.length === 0) {
+        setErrorMessage('No converted output paths are available to show.');
+        return;
+      }
+      try {
+        await revealInFolder(paths);
+      } catch (err) {
+        setErrorMessage(`Could not open output folder: ${errorText(err)}`);
+      }
+    },
+    [],
+  );
 
   const handleExecute = async (jobs: BatchExecutionItem[], isBatch: boolean) => {
     if (isProcessingRef.current) return;
@@ -399,14 +583,11 @@ export default function App() {
       return;
     }
 
-    let selectedDir: string | null;
-    try {
-      selectedDir = await open({ directory: true, multiple: false, title: 'Select Destination Folder' });
-    } catch (err) {
-      setErrorMessage(`Folder dialog error: ${errorText(err)}`);
-      return;
+    let selectedDir = outputDir;
+    if (!selectedDir) {
+      selectedDir = await handlePickOutputDir();
+      if (!selectedDir) return;
     }
-    if (!selectedDir) return; // user cancelled the dialog
 
     isProcessingRef.current = true;
     cancelledRef.current = false;
@@ -414,9 +595,18 @@ export default function App() {
     setIsDone(false);
     setErrorMessage(null);
 
+    const runnableIds = new Set(runnable.map(r => r.item.id));
+    setQueue(prev =>
+      prev.map(q =>
+        runnableIds.has(q.id) ? { ...q, status: 'queued', progress: 0, error: null } : q,
+      ),
+    );
+
     let succeeded = 0;
     let failed = 0;
     let cancelled = 0;
+    const completedIds = new Set<string>();
+    let lastCompletedName = '';
     const total = runnable.length;
 
     try {
@@ -425,19 +615,38 @@ export default function App() {
         const { item, options: jobOptions } = runnable[i];
         const inputPath = item.path as string;
 
+        activeJobItemIdRef.current = item.id;
         setActiveFileId(item.id);
-        setBatchStatus({ current: i + 1, total, currentName: item.name });
+        setQueue(prev =>
+          prev.map(q =>
+            q.id === item.id ? { ...q, status: 'working', progress: 0, error: null } : q,
+          ),
+        );
+        setBatchStatus({ current: i + 1, total, currentName: item.name, currentId: item.id });
         setProgress({ percent: 0 });
 
         let duration = item.probe?.duration;
         if (duration === undefined) {
           try {
-            duration = (await probeMedia(inputPath)).duration;
+            const probed = await probeMedia(inputPath);
+            duration = probed.info.duration;
+            setQueue(prev =>
+              prev.map(q =>
+                q.id === item.id
+                  ? { ...q, probe: probed.info, sizeBytes: probed.sizeBytes ?? q.sizeBytes }
+                  : q,
+              ),
+            );
           } catch (err) {
             appendLog(`[Warning] ffprobe failed for ${item.name}: ${errorText(err)}`);
           }
         }
-        if (cancelledRef.current) break;
+        if (cancelledRef.current) {
+          setQueue(prev =>
+            prev.map(q => (q.id === item.id ? { ...q, status: 'queued', progress: 0 } : q)),
+          );
+          break;
+        }
         activeDurationRef.current = duration;
 
         const sanitized: CommandOptions = { ...jobOptions };
@@ -461,22 +670,55 @@ export default function App() {
 
         try {
           const result = await invoke<JobFinishedEvent>('start_convert', { request });
-          if (result.success) succeeded++;
-          else if (result.cancelled || cancelledRef.current) cancelled++;
-          else {
+          if (result.success) {
+            succeeded++;
+            completedIds.add(item.id);
+            lastCompletedName = item.name;
+            setQueue(prev =>
+              prev.map(q =>
+                q.id === item.id
+                  ? {
+                      ...q,
+                      status: 'done',
+                      progress: 100,
+                      error: null,
+                      outputPath: result.output_path,
+                      outputName: baseName(result.output_path),
+                    }
+                  : q,
+              ),
+            );
+          } else if (result.cancelled || cancelledRef.current) {
+            cancelled++;
+            setQueue(prev =>
+              prev.map(q => (q.id === item.id ? { ...q, status: 'queued', progress: 0 } : q)),
+            );
+          } else {
             failed++;
-            setErrorMessage(`${item.name}: ${result.error ?? 'Conversion failed.'}`);
+            const msg = result.error ?? 'Conversion failed.';
+            setQueue(prev =>
+              prev.map(q => (q.id === item.id ? { ...q, status: 'error', progress: 0, error: msg } : q)),
+            );
+            setErrorMessage(`${item.name}: ${msg}`);
           }
         } catch (err) {
           if (cancelledRef.current) {
             cancelled++;
+            setQueue(prev =>
+              prev.map(q => (q.id === item.id ? { ...q, status: 'queued', progress: 0 } : q)),
+            );
           } else {
             failed++;
-            setErrorMessage(`${item.name}: ${errorText(err)}`);
-            appendLog(`[Failed] ${item.name}: ${errorText(err)}`);
+            const msg = errorText(err);
+            setQueue(prev =>
+              prev.map(q => (q.id === item.id ? { ...q, status: 'error', progress: 0, error: msg } : q)),
+            );
+            setErrorMessage(`${item.name}: ${msg}`);
+            appendLog(`[Failed] ${item.name}: ${msg}`);
           }
         } finally {
           currentJobIdRef.current = null;
+          activeJobItemIdRef.current = null;
         }
 
         if (cancelledRef.current) break;
@@ -485,24 +727,42 @@ export default function App() {
       const wasCancelled = cancelledRef.current;
       isProcessingRef.current = false;
       activeDurationRef.current = undefined;
+      activeJobItemIdRef.current = null;
       setIsProcessing(false);
       setProgress(null);
       setBatchStatus(null);
       const allOk = !wasCancelled && failed === 0 && succeeded > 0;
-      setIsDone(allOk);
+      const allQueueDone =
+        allOk &&
+        queueRef.current.length > 0 &&
+        queueRef.current.every(q => completedIds.has(q.id) || q.status === 'done');
+      setIsDone(allQueueDone);
 
       let summary: string;
       if (wasCancelled) {
-        summary = `⏹ Cancelled — ${succeeded} succeeded, ${failed} failed.`;
+        summary = `Cancelled: ${succeeded} succeeded, ${failed} failed.`;
       } else if (failed > 0) {
-        summary = `❌ ${failed} of ${total} conversion${total === 1 ? '' : 's'} failed (${succeeded} succeeded).`;
+        summary = `${failed} of ${total} conversion${total === 1 ? '' : 's'} failed (${succeeded} succeeded).`;
+      } else if (allQueueDone && queueRef.current.length > 1) {
+        summary = `All ${succeeded} files converted.`;
+      } else if (succeeded === 1) {
+        summary = `Converted "${lastCompletedName}".`;
       } else if (isBatch || total > 1) {
-        summary = `✅ All ${succeeded} conversions completed successfully!`;
+        summary = `Converted ${succeeded} files.`;
       } else {
-        summary = '✅ Conversion completed successfully!';
+        summary = 'Conversion complete.';
       }
       if (cancelled > 0 && !wasCancelled) summary += ` ${cancelled} cancelled.`;
       appendLog(`[Summary] ${summary}`);
+      if (allOk) {
+        if (allQueueDone && queueRef.current.length > 1) {
+          showToast('All files converted');
+        } else if (succeeded === 1) {
+          showToast(`Converted "${lastCompletedName}"`);
+        } else {
+          showToast(`Converted ${succeeded} files`);
+        }
+      }
       void notify(summary);
     }
   };
@@ -510,6 +770,13 @@ export default function App() {
   const handleCancel = async () => {
     cancelledRef.current = true;
     const jobId = currentJobIdRef.current;
+    const itemId = activeJobItemIdRef.current;
+    if (itemId) {
+      setQueue(prev =>
+        prev.map(q => (q.id === itemId ? { ...q, status: 'queued', progress: 0 } : q)),
+      );
+    }
+    showToast('Stopped');
     if (!jobId) return;
     try {
       const cancelledJob = await invoke<boolean>('cancel_job', { jobId });
@@ -534,9 +801,8 @@ export default function App() {
 
   const handleDropFiles = (files: File[]) => {
     // Native drops are delivered through onDragDropEvent with real OS paths.
-    // Browser-style drops carry no filesystem path and cannot be processed by FFmpeg.
     if (files.length > 0) {
-      appendLog('[Warning] Dropped files had no local path. Use "Add" or drop files from your file manager.');
+      appendLog('[Warning] Dropped files had no local path. Use "Add files" or drop files from your file manager.');
     }
   };
 
@@ -545,11 +811,9 @@ export default function App() {
       setIsDownloadingEngine(true);
       setDownloadError(null);
       setDownloadProgress(null);
-      appendLog('[System] Downloading engine...');
+      appendLog('[System] Downloading FFmpeg binaries...');
       await invoke<string>('download_ffmpeg');
-      const res = await invoke<Capabilities>('get_capabilities');
-      setCapabilities(res);
-      appendLog(`[System] ${res.version}`);
+      await loadCapabilities();
     } catch (err) {
       setDownloadError(errorText(err));
       appendLog(`[Error] Failed to install engine: ${errorText(err)}`);
@@ -564,7 +828,7 @@ export default function App() {
   const dlPercent = downloadProgress?.percent ?? null;
   const dlStageLabel = downloadProgress
     ? `${downloadProgress.stage === 'verifying' ? 'Verifying' : downloadProgress.stage === 'complete' ? 'Complete' : 'Downloading'} ${downloadProgress.binary}`
-    : 'Starting…';
+    : 'Starting download...';
   const dlBytesLabel =
     downloadProgress && downloadProgress.total_bytes
       ? `${(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} / ${(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -572,276 +836,145 @@ export default function App() {
         ? `${(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} MB`
         : '';
 
+  const engineState: EngineState = isDownloadingEngine
+    ? {
+        status: 'loading',
+        percent: dlPercent !== null ? Math.round(dlPercent) : null,
+        detail: dlStageLabel,
+      }
+    : capabilities === null
+      ? {
+          status: 'loading',
+          detail: 'Checking local FFmpeg...',
+        }
+      : capabilities.has_ffmpeg
+        ? {
+            status: 'ready',
+            version: capabilities.version,
+          }
+        : {
+            status: 'missing',
+            errorMessage: downloadError ?? 'FFmpeg binary not found on this machine.',
+          };
+
   return (
     <>
-      <div
-        style={{
-          position: 'relative',
-          padding: '0',
-          display: 'flex',
-          flexDirection: 'column',
-          height: '100vh',
-          background: 'var(--bg-base)',
-          userSelect: 'none',
+      <MediaEditor
+        capabilities={capabilities}
+        engineState={engineState}
+        onRetryEngine={() => {
+          void handleDownloadEngine();
         }}
-      >
-        <div
-          data-tauri-drag-region
-          style={{
-            height: '40px',
-            background: 'var(--bg-panel)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '0 16px',
-            borderBottom: '1px solid var(--border-light)',
-          }}
-        >
-          <span
-            data-tauri-drag-region
-            style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)', pointerEvents: 'none' }}
-          >
-            FFmpeg UI{' '}
-            <span style={{ color: 'var(--accent-primary)', fontSize: '0.8em', marginLeft: '4px' }}>
-              Desktop Native
-            </span>
-          </span>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 8, pointerEvents: 'auto' }}>
-            {capabilities && (
-              <span style={{ fontSize: '0.70rem', opacity: 0.5 }}>
-                {capabilities.has_ffmpeg ? '🟢' : '🔴'} {capabilities.version.split('-')[0].trim()}
-              </span>
+        onAddFiles={() => {
+          void handleAddFiles();
+        }}
+        onDropFiles={handleDropFiles}
+        onRemoveItem={handleRemoveItem}
+        onExecute={handleExecute}
+        onCancel={() => {
+          void handleCancel();
+        }}
+        onSaveItem={item => {
+          void handleSaveItem(item);
+        }}
+        onSaveAll={doneItems => {
+          void handleSaveAll(doneItems);
+        }}
+        onClearDone={handleClearDone}
+        saveItemLabel="Show"
+        saveAllLabel="Show all"
+        outputDir={outputDir}
+        onPickOutputDir={() => {
+          void handlePickOutputDir();
+        }}
+        isProcessing={isProcessing}
+        isDone={isDone}
+        terminalLogs={terminalLogs}
+        progress={progress}
+        queue={queue}
+        setQueue={setQueue}
+        activeFileId={activeFileId}
+        setActiveFileId={setActiveFileId}
+        mediaInfo={mediaInfo}
+        options={options}
+        setOptions={setOptions}
+        showInternalHeader={true}
+        enableWindowDragRegion={true}
+        isExternalDragOver={isExternalDragOver}
+        platform="desktop"
+        platformLabel="Desktop Native"
+        errorMessage={errorMessage}
+        onDismissError={() => setErrorMessage(null)}
+        onOpenExternalUrl={openExternalUrl}
+        batchStatus={batchStatus}
+        theme={theme}
+        onThemeChange={setTheme}
+        onToggleTheme={toggleTheme}
+        reduceTransparency={reduceTransparency}
+        onReduceTransparencyChange={setReduceTransparency}
+        toastMessage={toastMessage}
+      />
+
+      {(showMissingOverlay || showDownloadingOverlay) && (
+        <div role="dialog" aria-modal="true" className="desktop-engine-backdrop">
+          <div className="glass strong desktop-engine-dialog">
+            {showDownloadingOverlay ? (
+              <>
+                <h2>Downloading FFmpeg</h2>
+                <p>
+                  {dlStageLabel}
+                  {dlPercent !== null ? ` (${dlPercent.toFixed(0)}%)` : ''}
+                  {dlBytesLabel ? ` · ${dlBytesLabel}` : ''}
+                </p>
+                <div
+                  className="pbar"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={dlPercent !== null ? Math.round(dlPercent) : undefined}
+                >
+                  <i
+                    className={dlPercent === null ? 'desktop-pbar-indeterminate' : undefined}
+                    style={
+                      dlPercent !== null
+                        ? { width: `${Math.min(100, Math.max(0, dlPercent))}%` }
+                        : undefined
+                    }
+                  />
+                </div>
+                <pre className="desktop-engine-log">
+                  {terminalLogs.slice(-8).join('\n') || 'Preparing verified download...'}
+                </pre>
+              </>
+            ) : (
+              <>
+                <h2>FFmpeg Not Found</h2>
+                <p>
+                  FFmpeg is required to convert media files on this device. Download verified binaries
+                  automatically, or install FFmpeg to your system PATH.
+                </p>
+                {downloadError && (
+                  <p role="alert" style={{ color: 'var(--err, #d93025)', userSelect: 'text' }}>
+                    Download failed: {downloadError}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ width: '100%', justifyContent: 'center', minHeight: 44 }}
+                  onClick={() => {
+                    void handleDownloadEngine();
+                  }}
+                >
+                  {downloadError ? 'Retry Download' : 'Download FFmpeg Core'}
+                </button>
+                <p className="mute" style={{ fontSize: '12.5px', margin: '14px 0 0' }}>
+                  Downloads ~80 MB of prebuilt binaries (SHA-256 verified).
+                </p>
+              </>
             )}
-            <button
-              type="button"
-              onClick={toggleTheme}
-              title="Toggle theme"
-              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-              style={{
-                background: 'none',
-                border: 'none',
-                cursor: 'pointer',
-                padding: '4px 6px',
-                borderRadius: 4,
-                color: 'var(--text-2, #999)',
-                fontSize: '0.85rem',
-                fontFamily: 'inherit',
-              }}
-            >
-              {theme === 'dark' ? '☀' : '☾'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setAboutOpen(true)}
-              title="About FFmpeg UI"
-              aria-label="About FFmpeg UI"
-              style={{
-                background: 'none',
-                border: 'none',
-                cursor: 'pointer',
-                padding: '4px 6px',
-                borderRadius: 4,
-                color: 'var(--text-2, #999)',
-                fontSize: '0.72rem',
-                fontWeight: 600,
-                fontFamily: 'inherit',
-              }}
-            >
-              ?
-            </button>
-          </span>
-        </div>
-
-        {(showMissingOverlay || showDownloadingOverlay) && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              zIndex: 9999,
-              background: 'rgba(0, 0, 0, 0.85)',
-              backdropFilter: 'blur(12px)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexDirection: 'column',
-              gap: '20px',
-              padding: '40px',
-            }}
-          >
-            <div
-              style={{
-                background: 'var(--glass, rgba(30,30,30,0.95))',
-                border: '1px solid var(--border, #333)',
-                borderRadius: '16px',
-                padding: '40px 48px',
-                maxWidth: '480px',
-                width: '100%',
-                textAlign: 'center',
-                boxShadow: '0 20px 60px rgba(0,0,0,0.5)',
-              }}
-            >
-              {showDownloadingOverlay ? (
-                <>
-                  <div style={{ fontSize: '48px', marginBottom: '16px' }}>⏬</div>
-                  <h2 style={{ color: 'var(--text-1, #f5f5f5)', fontSize: '1.3rem', fontWeight: 700, margin: '0 0 8px' }}>
-                    Downloading FFmpeg Core...
-                  </h2>
-                  <p style={{ color: 'var(--text-2, #aaa)', fontSize: '0.85rem', lineHeight: 1.5, margin: '0 0 20px' }}>
-                    {dlStageLabel}
-                    {dlPercent !== null ? ` — ${dlPercent.toFixed(0)}%` : ''}
-                    {dlBytesLabel ? ` (${dlBytesLabel})` : ''}
-                  </p>
-                  <div
-                    role="progressbar"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={dlPercent !== null ? Math.round(dlPercent) : undefined}
-                    style={{
-                      width: '100%',
-                      height: '6px',
-                      background: 'var(--border, #333)',
-                      borderRadius: '3px',
-                      overflow: 'hidden',
-                      marginBottom: '16px',
-                    }}
-                  >
-                    <div
-                      style={{
-                        width: dlPercent !== null ? `${Math.min(100, Math.max(0, dlPercent))}%` : '100%',
-                        height: '100%',
-                        background: 'var(--active, #f5f5f5)',
-                        borderRadius: '3px',
-                        transition: 'width 0.2s ease',
-                        animation: dlPercent === null ? 'downloadPulse 1.5s ease-in-out infinite' : undefined,
-                      }}
-                    />
-                  </div>
-                  <div
-                    style={{
-                      background: 'rgba(0,0,0,0.3)',
-                      borderRadius: '8px',
-                      padding: '10px 14px',
-                      maxHeight: '120px',
-                      overflowY: 'auto',
-                      textAlign: 'left',
-                      fontFamily: 'monospace',
-                      fontSize: '0.72rem',
-                      color: 'var(--text-2, #888)',
-                      lineHeight: 1.6,
-                    }}
-                  >
-                    {terminalLogs.slice(-8).map((log, i) => (
-                      <div key={i}>{log}</div>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div style={{ fontSize: '48px', marginBottom: '16px' }}>⚠️</div>
-                  <h2 style={{ color: 'var(--text-1, #f5f5f5)', fontSize: '1.3rem', fontWeight: 700, margin: '0 0 8px' }}>
-                    FFmpeg Not Found
-                  </h2>
-                  <p style={{ color: 'var(--text-2, #aaa)', fontSize: '0.85rem', lineHeight: 1.5, margin: '0 0 24px' }}>
-                    FFmpeg is required to process media files but was not detected on this machine. Click below to
-                    automatically download the required binaries.
-                  </p>
-                  {downloadError && (
-                    <p role="alert" style={{ color: '#f87171', fontSize: '0.8rem', margin: '0 0 16px', userSelect: 'text' }}>
-                      Download failed: {downloadError}
-                    </p>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleDownloadEngine}
-                    style={{
-                      width: '100%',
-                      padding: '14px 24px',
-                      fontSize: '0.9rem',
-                      fontWeight: 700,
-                      fontFamily: 'inherit',
-                      background: 'var(--active, #f5f5f5)',
-                      color: 'var(--active-fg, #171717)',
-                      border: 'none',
-                      borderRadius: '10px',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '8px',
-                      transition: 'opacity 0.2s ease',
-                      boxShadow: '0 4px 14px rgba(0,0,0,0.2)',
-                    }}
-                    onMouseOver={e => (e.currentTarget.style.opacity = '0.85')}
-                    onMouseOut={e => (e.currentTarget.style.opacity = '1')}
-                  >
-                    {downloadError ? '🔁 Retry Download' : '⬇️ Download FFmpeg Core'}
-                  </button>
-                  <p style={{ color: 'var(--text-3, #666)', fontSize: '0.72rem', marginTop: '16px', lineHeight: 1.4 }}>
-                    Downloads ~80 MB of prebuilt binaries (SHA-256 verified).
-                    <br />
-                    Alternatively, install FFmpeg to your system PATH manually.
-                  </p>
-                </>
-              )}
-            </div>
-            <style>{`
-              @keyframes downloadPulse {
-                0%, 100% { opacity: 0.4; transform: scaleX(0.3); transform-origin: left; }
-                50% { opacity: 1; transform: scaleX(1); transform-origin: left; }
-              }
-            `}</style>
           </div>
-        )}
-
-        <div
-          style={{
-            flex: 1,
-            padding: '2rem',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-            boxSizing: 'border-box',
-          }}
-        >
-          <MediaEditor
-            capabilities={capabilities}
-            onAddFiles={handleAddFiles}
-            onDropFiles={handleDropFiles}
-            onExecute={handleExecute}
-            onCancel={handleCancel}
-            isProcessing={isProcessing}
-            isDone={isDone}
-            terminalLogs={terminalLogs}
-            progress={progress}
-            queue={queue}
-            setQueue={setQueue}
-            activeFileId={activeFileId}
-            setActiveFileId={setActiveFileId}
-            mediaInfo={mediaInfo}
-            options={options}
-            setOptions={setOptions}
-            showInternalHeader={false}
-            platform="desktop"
-            platformLabel="Desktop Native"
-            errorMessage={errorMessage}
-            onDismissError={() => setErrorMessage(null)}
-            onOpenExternalUrl={openExternalUrl}
-            batchStatus={batchStatus}
-            theme={theme}
-            onToggleTheme={toggleTheme}
-          />
         </div>
-      </div>
-
-      {aboutOpen && (
-        <AboutModal
-          platform="Desktop (Tauri)"
-          ffmpegVersion={capabilities?.version ?? null}
-          onClose={() => setAboutOpen(false)}
-          onOpenExternalUrl={openExternalUrl}
-        />
       )}
     </>
   );

@@ -15,6 +15,8 @@
         "title": "FFmpeg UI",
         "width": 1100,
         "height": 900,
+        "minWidth": 760,
+        "minHeight": 580,
         "resizable": true,
         "fullscreen": false,
         "decorations": true

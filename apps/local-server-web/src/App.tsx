@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MediaEditor } from '@ffmpeg-ui/ui';
-import type { BatchExecutionItem, BatchStatus, MediaInfo, MediaItem, ProgressInfo } from '@ffmpeg-ui/ui';
+import type {
+  BatchExecutionItem,
+  BatchStatus,
+  EngineState,
+  MediaInfo,
+  MediaItem,
+  ProgressInfo,
+} from '@ffmpeg-ui/ui';
 import type { CommandOptions } from '@ffmpeg-ui/core';
 
 interface CapabilitiesResponse {
@@ -43,8 +50,10 @@ interface ProgressEventPayload {
 
 type StreamOutcome = 'done' | 'cancelled';
 
+const THEME_STORAGE_KEY = 'ffmpeg-ui-theme';
+const GLASS_STORAGE_KEY = 'ffmpeg-ui-glass';
 const SERVER_UNREACHABLE_MSG =
-  'Unable to reach the local Flask server (http://127.0.0.1:5000). Start the local server and reload the page.';
+  'Unable to reach the local Flask server (http://127.0.0.1:5000). Start the local server and retry.';
 
 function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message.trim()) {
@@ -63,6 +72,27 @@ function authHeaders(token: string, extra?: Record<string, string>): Record<stri
     'X-Local-Token': token,
     ...extra,
   };
+}
+
+function readInitialTheme(): 'dark' | 'light' {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    // storage unavailable
+  }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function readInitialReduceTransparency(): boolean {
+  try {
+    return window.localStorage.getItem(GLASS_STORAGE_KEY) === 'solid';
+  } catch {
+    return false;
+  }
 }
 
 async function readApiJson<T>(res: Response, fallbackContext: string): Promise<T> {
@@ -141,8 +171,31 @@ async function triggerBatchZipDownload(jobIds: string[], token: string): Promise
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
 }
 
+function formatProgressLog(payload: ProgressEventPayload): string {
+  const parts: string[] = [];
+  if (typeof payload.frame === 'number' && payload.frame > 0) {
+    parts.push(`frame=${payload.frame}`);
+  }
+  if (typeof payload.fps === 'number' && payload.fps > 0) {
+    parts.push(`fps=${payload.fps.toFixed(1)}`);
+  }
+  if (typeof payload.size_mb === 'number' && payload.size_mb > 0) {
+    parts.push(`size=${payload.size_mb.toFixed(2)}MB`);
+  }
+  if (typeof payload.progress === 'number') {
+    parts.push(`progress=${payload.progress.toFixed(1)}%`);
+  }
+  if (typeof payload.eta_sec === 'number' && payload.eta_sec > 0) {
+    parts.push(`eta=${Math.round(payload.eta_sec)}s`);
+  }
+  return parts.join(' ');
+}
+
 export default function App() {
   const [capabilities, setCapabilities] = useState<{ has_ffmpeg: boolean; version: string } | null>(null);
+  const [serverBootstrapState, setServerBootstrapState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const [queue, setQueue] = useState<MediaItem[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -151,6 +204,9 @@ export default function App() {
   const [progress, setProgress] = useState<ProgressInfo | null>(null);
   const [batchStatus, setBatchStatus] = useState<BatchStatus | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(readInitialTheme);
+  const [reduceTransparency, setReduceTransparency] = useState<boolean>(readInitialReduceTransparency);
+  const [toastMessage, setToastMessage] = useState<{ id: number; text: string } | null>(null);
   const [options, setOptions] = useState<CommandOptions>({
     mode: 'convert',
     fmt: 'mp4',
@@ -161,12 +217,52 @@ export default function App() {
 
   const authTokenRef = useRef<string | null>(null);
   const currentJobIdRef = useRef<string | null>(null);
+  const activeJobItemIdRef = useRef<string | null>(null);
+  const queueRef = useRef<MediaItem[]>(queue);
   const eventSourceRef = useRef<EventSource | null>(null);
   const cancelRequestedRef = useRef(false);
   const cancelStreamRef = useRef<(() => void) | null>(null);
+  const completedJobsRef = useRef<Map<string, string>>(new Map());
+  const toastCounterRef = useRef(0);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
 
   const appendLog = useCallback((line: string) => {
     setTerminalLogs(prev => [...prev.slice(-199), line]);
+  }, []);
+
+  const showToast = useCallback((text: string) => {
+    toastCounterRef.current += 1;
+    setToastMessage({ id: toastCounterRef.current, text });
+  }, []);
+
+  // Theme and glass preference synced to documentElement + localStorage.
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // storage unavailable
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    if (reduceTransparency) {
+      document.documentElement.dataset.glass = 'solid';
+    } else {
+      delete document.documentElement.dataset.glass;
+    }
+    try {
+      window.localStorage.setItem(GLASS_STORAGE_KEY, reduceTransparency ? 'solid' : 'glass');
+    } catch {
+      // storage unavailable
+    }
+  }, [reduceTransparency]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
   const fetchAuthToken = useCallback(async (): Promise<string> => {
@@ -193,7 +289,13 @@ export default function App() {
     return fetchAuthToken();
   }, [fetchAuthToken]);
 
-  // Bootstrap auth token and server capabilities on mount
+  const handleRetryServer = useCallback(() => {
+    setServerBootstrapState('loading');
+    setServerError(null);
+    setBootstrapAttempt(prev => prev + 1);
+  }, []);
+
+  // Bootstrap auth token and server capabilities on mount (and on explicit retry)
   useEffect(() => {
     let cancelled = false;
 
@@ -203,6 +305,8 @@ export default function App() {
       } catch (err: unknown) {
         if (!cancelled) {
           const msg = getErrorMessage(err, SERVER_UNREACHABLE_MSG);
+          setServerBootstrapState('error');
+          setServerError(msg);
           setErrorMessage(msg);
           appendLog(`[Error] ${msg}`);
         }
@@ -212,18 +316,26 @@ export default function App() {
       try {
         const res = await fetch('/capabilities');
         const data = await readApiJson<CapabilitiesResponse>(res, 'Failed to load server capabilities');
-        if (!cancelled) {
-          setCapabilities({
-            has_ffmpeg: Boolean(data.has_ffmpeg),
-            version: data.version || 'unknown',
-          });
-          if (!data.has_ffmpeg) {
-            setErrorMessage('FFmpeg was not detected on the local server PATH. Install FFmpeg and restart the server.');
-          }
+        if (cancelled) return;
+        setCapabilities({
+          has_ffmpeg: Boolean(data.has_ffmpeg),
+          version: data.version || 'unknown',
+        });
+        setServerBootstrapState('ready');
+        if (!data.has_ffmpeg) {
+          const msg = 'FFmpeg was not detected on the local server PATH. Install FFmpeg and restart the server.';
+          setServerError(msg);
+          setErrorMessage(msg);
+        } else {
+          setServerError(null);
+          setErrorMessage(null);
+          appendLog(`[System] Local server FFmpeg ${data.version || 'ready'}`);
         }
       } catch (err: unknown) {
         if (!cancelled) {
           const msg = getErrorMessage(err, 'Failed to load FFmpeg capabilities from local server.');
+          setServerBootstrapState('error');
+          setServerError(msg);
           setErrorMessage(msg);
           appendLog(`[Error] ${msg}`);
         }
@@ -235,7 +347,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [appendLog, fetchAuthToken]);
+  }, [appendLog, bootstrapAttempt, fetchAuthToken]);
 
   // Ensure any active EventSource is closed on unmount
   useEffect(() => {
@@ -290,8 +402,12 @@ export default function App() {
             id: data.file_id || crypto.randomUUID(),
             name: data.original_name || file.name,
             path: data.stored_name,
+            sizeBytes: file.size,
             previewUrl,
             probe: data.probe ?? null,
+            status: 'queued',
+            progress: 0,
+            error: null,
           });
         } catch (err: unknown) {
           const msg = getErrorMessage(err, `Failed to upload "${file.name}"`);
@@ -303,6 +419,7 @@ export default function App() {
       if (uploadedItems.length > 0) {
         setQueue(prev => [...prev, ...uploadedItems]);
         setActiveFileId(prev => prev ?? uploadedItems[0].id);
+        setIsDone(false);
       }
 
       if (uploadErrors.length > 0) {
@@ -312,9 +429,79 @@ export default function App() {
     [appendLog, ensureAuthToken],
   );
 
+  const handleRemoveItem = useCallback((item: MediaItem) => {
+    completedJobsRef.current.delete(item.id);
+    setQueue(prev => {
+      const next = prev.filter(q => q.id !== item.id);
+      setActiveFileId(curr => (curr === item.id ? (next[0]?.id ?? null) : curr));
+      return next;
+    });
+  }, []);
+
+  const handleClearDone = useCallback(() => {
+    setQueue(prev => {
+      prev.forEach(q => {
+        if (q.status === 'done') completedJobsRef.current.delete(q.id);
+      });
+      const remaining = prev.filter(q => q.status !== 'done');
+      setActiveFileId(curr =>
+        curr && remaining.some(q => q.id === curr) ? curr : (remaining[0]?.id ?? null),
+      );
+      return remaining;
+    });
+    setIsDone(false);
+  }, []);
+
+  const handleSaveItem = useCallback(
+    async (item: MediaItem) => {
+      const jobId = completedJobsRef.current.get(item.id);
+      if (!jobId) {
+        setErrorMessage(`Output for "${item.name}" is unavailable. Convert the file again.`);
+        return;
+      }
+      try {
+        const token = await ensureAuthToken();
+        triggerSingleDownload(jobId, token);
+        showToast(`Saving "${item.name}"`);
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err, `Failed to save "${item.name}"`);
+        setErrorMessage(msg);
+      }
+    },
+    [ensureAuthToken, showToast],
+  );
+
+  const handleSaveAll = useCallback(
+    async (doneItems: MediaItem[]) => {
+      const jobIds = doneItems
+        .map(item => completedJobsRef.current.get(item.id))
+        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      if (jobIds.length === 0) {
+        setErrorMessage('No converted outputs are available to save.');
+        return;
+      }
+      try {
+        const token = await ensureAuthToken();
+        if (jobIds.length === 1) {
+          triggerSingleDownload(jobIds[0], token);
+          showToast('Saving file');
+        } else {
+          appendLog(`[Batch] Downloading ${jobIds.length} outputs as batch_converted.zip`);
+          await triggerBatchZipDownload(jobIds, token);
+          showToast(`Saved ${jobIds.length} files as ZIP`);
+        }
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err, 'Failed to download converted files.');
+        setErrorMessage(msg);
+        appendLog(`[Error] ${msg}`);
+      }
+    },
+    [appendLog, ensureAuthToken, showToast],
+  );
+
   const streamJobProgress = useCallback(
-    (jobId: string, token: string): Promise<StreamOutcome> => {
-      return new Promise<StreamOutcome>((resolve, reject) => {
+    (jobId: string, token: string, itemId: string | null): Promise<{ outcome: StreamOutcome; output?: string }> => {
+      return new Promise((resolve, reject) => {
         if (eventSourceRef.current) {
           eventSourceRef.current.close();
           eventSourceRef.current = null;
@@ -323,8 +510,9 @@ export default function App() {
         const es = new EventSource(withTokenQuery(`/progress/${encodeURIComponent(jobId)}`, token));
         eventSourceRef.current = es;
         let settled = false;
+        let lastLoggedPct = -10;
 
-        const finish = (outcome: StreamOutcome | Error) => {
+        const finish = (outcome: { outcome: StreamOutcome; output?: string } | Error) => {
           if (settled) return;
           settled = true;
           es.close();
@@ -340,7 +528,7 @@ export default function App() {
         };
 
         cancelStreamRef.current = () => {
-          finish('cancelled');
+          finish({ outcome: 'cancelled' });
         };
 
         es.onmessage = (event: MessageEvent<string>) => {
@@ -353,13 +541,24 @@ export default function App() {
           }
 
           if (payload.status === 'processing') {
+            const pct = typeof payload.progress === 'number' ? Math.min(100, Math.max(0, payload.progress)) : 0;
             setProgress({
-              percent: typeof payload.progress === 'number' ? payload.progress : 0,
+              percent: pct,
               fps: typeof payload.fps === 'number' ? payload.fps : undefined,
               frame: typeof payload.frame === 'number' ? payload.frame : undefined,
               sizeMb: typeof payload.size_mb === 'number' ? payload.size_mb : undefined,
               etaSec: typeof payload.eta_sec === 'number' ? payload.eta_sec : undefined,
             });
+            if (itemId) {
+              setQueue(prev =>
+                prev.map(q => (q.id === itemId && q.status === 'working' ? { ...q, progress: pct } : q)),
+              );
+            }
+            if (pct - lastLoggedPct >= 5) {
+              lastLoggedPct = pct;
+              const line = formatProgressLog(payload);
+              if (line) appendLog(line);
+            }
           } else if (payload.status === 'done') {
             setProgress({
               percent: 100,
@@ -368,9 +567,9 @@ export default function App() {
               sizeMb: typeof payload.size_mb === 'number' ? payload.size_mb : undefined,
               etaSec: 0,
             });
-            finish('done');
+            finish({ outcome: 'done', output: payload.output });
           } else if (payload.status === 'cancelled') {
-            finish('cancelled');
+            finish({ outcome: 'cancelled' });
           } else if (payload.status === 'error') {
             const errMsg = payload.error || 'FFmpeg processing failed on local server.';
             finish(new Error(errMsg));
@@ -379,7 +578,7 @@ export default function App() {
 
         es.onerror = () => {
           if (cancelRequestedRef.current) {
-            finish('cancelled');
+            finish({ outcome: 'cancelled' });
             return;
           }
           finish(new Error('Lost connection to local server while streaming progress.'));
@@ -433,7 +632,7 @@ export default function App() {
           }
 
           currentJobIdRef.current = data.job_id;
-          const outcome = await streamJobProgress(data.job_id, token);
+          const { outcome } = await streamJobProgress(data.job_id, token, null);
           currentJobIdRef.current = null;
 
           if (outcome === 'cancelled' || cancelRequestedRef.current) {
@@ -444,10 +643,22 @@ export default function App() {
 
           triggerSingleDownload(data.job_id, token);
           setIsDone(true);
+          showToast('Merged file saved');
           return;
         }
 
-        const completedJobIds: string[] = [];
+        const jobItemIds = new Set(jobs.map(j => j.item.id));
+        jobItemIds.forEach(id => completedJobsRef.current.delete(id));
+        setQueue(prev =>
+          prev.map(q =>
+            jobItemIds.has(q.id) ? { ...q, status: 'queued', progress: 0, error: null } : q,
+          ),
+        );
+
+        let completedCount = 0;
+        let failedCount = 0;
+        const completedIds = new Set<string>();
+        let lastCompletedName = '';
 
         for (let i = 0; i < jobs.length; i += 1) {
           if (cancelRequestedRef.current) {
@@ -456,61 +667,112 @@ export default function App() {
 
           const { item, options: itemOptions } = jobs[i];
           if (!item.path) {
-            throw new Error(`File "${item.name}" is missing its uploaded server reference.`);
+            const msg = `File "${item.name}" is missing its uploaded server reference.`;
+            failedCount += 1;
+            setQueue(prev =>
+              prev.map(q => (q.id === item.id ? { ...q, status: 'error', progress: 0, error: msg } : q)),
+            );
+            setErrorMessage(msg);
+            continue;
           }
 
+          activeJobItemIdRef.current = item.id;
+          setQueue(prev =>
+            prev.map(q =>
+              q.id === item.id ? { ...q, status: 'working', progress: 0, error: null } : q,
+            ),
+          );
           setBatchStatus({
             current: i + 1,
             total: jobs.length,
             currentName: item.name,
+            currentId: item.id,
           });
           setProgress({ percent: 0 });
 
-          const res = await fetch('/convert', {
-            method: 'POST',
-            headers: authHeaders(token, { 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-              stored_name: item.path,
-              original_name: item.name,
-              options: buildStructuredConvertOptions(itemOptions),
-            }),
-          });
-          const data = await readApiJson<JobStartResponse>(res, `Conversion failed to start for "${item.name}"`);
-          if (!data.job_id) {
-            throw new Error(`Server did not return a job ID for "${item.name}".`);
-          }
-          if (data.command) {
-            appendLog(`[Command] ${data.command}`);
-          }
+          try {
+            const res = await fetch('/convert', {
+              method: 'POST',
+              headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+              body: JSON.stringify({
+                stored_name: item.path,
+                original_name: item.name,
+                options: buildStructuredConvertOptions(itemOptions),
+              }),
+            });
+            const data = await readApiJson<JobStartResponse>(res, `Conversion failed to start for "${item.name}"`);
+            if (!data.job_id) {
+              throw new Error(`Server did not return a job ID for "${item.name}".`);
+            }
+            if (data.command) {
+              appendLog(`[Command] ${data.command}`);
+            }
 
-          currentJobIdRef.current = data.job_id;
-          const outcome = await streamJobProgress(data.job_id, token);
-          currentJobIdRef.current = null;
+            currentJobIdRef.current = data.job_id;
+            const { outcome, output } = await streamJobProgress(data.job_id, token, item.id);
+            currentJobIdRef.current = null;
 
-          if (outcome === 'cancelled' || cancelRequestedRef.current) {
-            appendLog(`[Cancelled] Stopped during "${item.name}".`);
-            setIsDone(false);
-            return;
+            if (outcome === 'cancelled' || cancelRequestedRef.current) {
+              setQueue(prev =>
+                prev.map(q => (q.id === item.id ? { ...q, status: 'queued', progress: 0 } : q)),
+              );
+              appendLog(`[Cancelled] Stopped during "${item.name}".`);
+              setIsDone(false);
+              return;
+            }
+
+            completedJobsRef.current.set(item.id, data.job_id);
+            setQueue(prev =>
+              prev.map(q =>
+                q.id === item.id
+                  ? {
+                      ...q,
+                      status: 'done',
+                      progress: 100,
+                      error: null,
+                      outputName: output ?? q.outputName,
+                    }
+                  : q,
+              ),
+            );
+            completedCount += 1;
+            completedIds.add(item.id);
+            lastCompletedName = item.name;
+            appendLog(`[Done] Finished "${item.name}"`);
+          } catch (err: unknown) {
+            if (cancelRequestedRef.current) {
+              setQueue(prev =>
+                prev.map(q => (q.id === item.id ? { ...q, status: 'queued', progress: 0 } : q)),
+              );
+              break;
+            }
+            const msg = getErrorMessage(err, `Conversion failed for "${item.name}"`);
+            failedCount += 1;
+            setQueue(prev =>
+              prev.map(q =>
+                q.id === item.id ? { ...q, status: 'error', progress: 0, error: msg } : q,
+              ),
+            );
+            setErrorMessage(msg);
+            appendLog(`[Error] ${msg}`);
+          } finally {
+            currentJobIdRef.current = null;
+            activeJobItemIdRef.current = null;
           }
-
-          completedJobIds.push(data.job_id);
-          appendLog(`[Done] Finished "${item.name}"`);
         }
 
-        if (cancelRequestedRef.current) {
-          setIsDone(false);
-          return;
-        }
-
-        if (completedJobIds.length === 1) {
-          triggerSingleDownload(completedJobIds[0], token);
-        } else if (completedJobIds.length > 1) {
-          appendLog(`[Batch] Downloading ${completedJobIds.length} outputs as batch_converted.zip`);
-          await triggerBatchZipDownload(completedJobIds, token);
-        }
-
-        if (completedJobIds.length > 0) {
-          setIsDone(true);
+        if (!cancelRequestedRef.current && completedCount > 0 && failedCount === 0) {
+          const allQueueDone =
+            queueRef.current.length > 0 &&
+            queueRef.current.every(q => completedIds.has(q.id) || q.status === 'done');
+          setIsDone(allQueueDone);
+          if (allQueueDone && queueRef.current.length > 1) {
+            showToast('All files converted');
+          } else if (completedCount === 1) {
+            showToast(`Converted "${lastCompletedName}"`);
+          } else {
+            showToast(`Converted ${completedCount} files`);
+          }
         }
       } catch (err: unknown) {
         const msg = getErrorMessage(err, 'Conversion failed on local server.');
@@ -519,17 +781,25 @@ export default function App() {
         setIsDone(false);
       } finally {
         currentJobIdRef.current = null;
+        activeJobItemIdRef.current = null;
         setIsProcessing(false);
         setProgress(null);
         setBatchStatus(null);
       }
     },
-    [appendLog, ensureAuthToken, isProcessing, queue, streamJobProgress],
+    [appendLog, ensureAuthToken, isProcessing, queue, showToast, streamJobProgress],
   );
 
   const handleCancel = useCallback(async () => {
     cancelRequestedRef.current = true;
     const jobId = currentJobIdRef.current;
+    const itemId = activeJobItemIdRef.current;
+
+    if (itemId) {
+      setQueue(prev =>
+        prev.map(q => (q.id === itemId ? { ...q, status: 'queued', progress: 0 } : q)),
+      );
+    }
 
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
@@ -557,16 +827,19 @@ export default function App() {
     }
 
     currentJobIdRef.current = null;
+    activeJobItemIdRef.current = null;
     setIsProcessing(false);
     setIsDone(false);
     setProgress(null);
     setBatchStatus(null);
-  }, [appendLog, ensureAuthToken]);
+    showToast('Stopped');
+  }, [appendLog, ensureAuthToken, showToast]);
 
   const handleOpenFilePicker = useCallback(() => {
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
+    input.accept = 'audio/*,video/*';
     input.onchange = (event: Event) => {
       const target = event.target as HTMLInputElement | null;
       const selected = Array.from(target?.files ?? []);
@@ -579,17 +852,48 @@ export default function App() {
     ? queue.find(item => item.id === activeFileId)?.probe ?? null
     : null;
 
+  const engineState: EngineState =
+    serverBootstrapState === 'loading'
+      ? {
+          status: 'loading',
+          detail: 'Connecting to local server...',
+        }
+      : serverBootstrapState === 'error'
+        ? {
+            status: 'error',
+            errorMessage: serverError ?? SERVER_UNREACHABLE_MSG,
+          }
+        : capabilities?.has_ffmpeg
+          ? {
+              status: 'ready',
+              version: capabilities.version,
+            }
+          : {
+              status: 'missing',
+              errorMessage: serverError ?? 'FFmpeg not detected on local server PATH.',
+            };
+
   return (
     <MediaEditor
       capabilities={capabilities}
+      engineState={engineState}
+      onRetryEngine={handleRetryServer}
       onAddFiles={handleOpenFilePicker}
       onDropFiles={files => {
         void handleUploadFiles(files);
       }}
+      onRemoveItem={handleRemoveItem}
       onExecute={handleExecute}
       onCancel={() => {
         void handleCancel();
       }}
+      onSaveItem={item => {
+        void handleSaveItem(item);
+      }}
+      onSaveAll={doneItems => {
+        void handleSaveAll(doneItems);
+      }}
+      onClearDone={handleClearDone}
       isProcessing={isProcessing}
       isDone={isDone}
       terminalLogs={terminalLogs}
@@ -606,6 +910,12 @@ export default function App() {
       platformLabel="Local Server"
       errorMessage={errorMessage}
       onDismissError={() => setErrorMessage(null)}
+      theme={theme}
+      onThemeChange={setTheme}
+      onToggleTheme={toggleTheme}
+      reduceTransparency={reduceTransparency}
+      onReduceTransparencyChange={setReduceTransparency}
+      toastMessage={toastMessage}
     />
   );
 }

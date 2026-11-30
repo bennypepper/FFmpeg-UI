@@ -2,14 +2,9 @@ html,
 body {
   margin: 0;
   padding: 0;
-  height: 100%;
-  overflow: hidden;
-  font-family: var(--font-sans);
+  min-height: 100%;
 }
 
 #root {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--bg-color);
+  min-height: 100vh;
 }

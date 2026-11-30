@@ -1,1 +1,74 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
 
+#root {
+  min-height: 100vh;
+}
+
+.desktop-engine-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgb(0 0 0 / 0.35);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.desktop-engine-dialog {
+  max-width: 460px;
+  width: 100%;
+  border-radius: 26px;
+  padding: 28px 30px;
+  text-align: center;
+}
+
+.desktop-engine-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+  letter-spacing: -0.015em;
+}
+
+.desktop-engine-dialog p {
+  margin: 0 0 18px;
+  color: var(--ink2);
+  line-height: 1.5;
+}
+
+.desktop-engine-log {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #0d0f12;
+  color: #d7dbe2;
+  max-height: 130px;
+  overflow-y: auto;
+  text-align: left;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+}
+
+@keyframes desktop-download-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scaleX(0.32);
+    transform-origin: left;
+  }
+  50% {
+    opacity: 1;
+    transform: scaleX(1);
+    transform-origin: left;
+  }
+}
+
+.desktop-pbar-indeterminate {
+  width: 100%;
+  animation: desktop-download-pulse 1.4s ease-in-out infinite;
+}
