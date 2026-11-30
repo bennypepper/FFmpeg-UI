@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Contrast, Copy, Film, Info, Terminal } from 'lucide-react';
+import { Check, Contrast, Copy, Info, Terminal } from 'lucide-react';
 import type { RuntimePlatform } from '@ffmpeg-ui/core';
 import type { EngineState } from '../types';
 import { LiquidSwitch } from './LiquidSwitch';
@@ -144,7 +144,19 @@ export function TopBar({
       >
         <div className="brand">
           <span className="logo" aria-hidden="true">
-            <Film size={17} />
+            <svg
+              width="100%"
+              height="100%"
+              viewBox="0 0 32 32"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8.5 8.5H16L8.5 16v7.5L23.5 8.5V16L16 23.5h7.5" />
+            </svg>
           </span>
           FFmpeg UI
         </div>

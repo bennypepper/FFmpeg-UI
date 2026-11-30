@@ -31,6 +31,9 @@
   --err-tint: rgb(217 48 37 / .12);
   --warn: #b45309;
   --warn-tint: rgb(180 83 9 / .12);
+  --logo-bg: #141518;
+  --logo-fg: #f5f5f7;
+  --logo-shadow: inset 0 1px 0 rgb(255 255 255 / .20), 0 1px 3px rgb(0 0 0 / .22);
 }
 
 :root[data-theme="dark"] {
@@ -61,6 +64,9 @@
   --err-tint: rgb(255 107 107 / .14);
   --warn: #fbbf24;
   --warn-tint: rgb(251 191 36 / .14);
+  --logo-bg: #f2f3f5;
+  --logo-fg: #141518;
+  --logo-shadow: inset 0 1px 0 rgb(255 255 255 / .80), 0 1px 4px rgb(0 0 0 / .45);
 }
 
 *, *::before, *::after {
@@ -272,8 +278,9 @@ header.bar {
   border-radius: 9px;
   display: grid;
   place-items: center;
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--logo-bg);
+  color: var(--logo-fg);
+  box-shadow: var(--logo-shadow);
   flex-shrink: 0;
 }
 
@@ -638,7 +645,7 @@ button.pill:hover {
   min-height: 0;
   overflow: auto;
   margin: 0 -10px;
-  padding: 0 10px 4px;
+  padding: 0 10px 12px;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: rgb(127 127 135 / .5) transparent;
@@ -873,6 +880,10 @@ fieldset:disabled {
   align-items: center;
   font-weight: 600;
   gap: 8px;
+}
+
+.cl label {
+  white-space: nowrap;
 }
 
 .cv {
@@ -1449,5 +1460,117 @@ details.adv summary {
   }
   .sep {
     display: none;
+  }
+}
+
+/* Desktop native translucent window (Tauri transparent window with Acrylic/HudWindow) */
+:root[data-window-translucent="true"]:not([data-glass="solid"]),
+:root[data-window-translucent="true"]:not([data-glass="solid"]) body {
+  background: transparent;
+}
+
+:root[data-window-translucent="true"]:not([data-glass="solid"]) .orbs {
+  background:
+    radial-gradient(60vmax 38vmax at 10% -6%, rgb(255 255 255 / .22), transparent 62%),
+    radial-gradient(48vmax 42vmax at 96% 18%, rgb(110 120 140 / .12), transparent 64%),
+    linear-gradient(160deg, rgb(244 246 250 / .16), rgb(228 232 240 / .12));
+}
+
+:root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .orbs {
+  background:
+    radial-gradient(60vmax 38vmax at 10% -6%, rgb(120 130 152 / .14), transparent 62%),
+    radial-gradient(48vmax 42vmax at 96% 18%, rgb(255 255 255 / .05), transparent 64%),
+    linear-gradient(160deg, rgb(14 16 20 / .24), rgb(8 10 14 / .20));
+}
+
+:root[data-window-translucent="true"]:not([data-glass="solid"]) .glass {
+  background: rgb(246 247 249 / .56);
+}
+
+:root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .glass {
+  background: rgb(24 26 30 / .56);
+}
+
+:root[data-window-translucent="true"]:not([data-glass="solid"]) .glass.strong {
+  background: rgb(246 247 249 / .72);
+}
+
+:root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .glass.strong {
+  background: rgb(26 28 33 / .72);
+}
+
+:root[data-window-translucent="true"]:not([data-glass="solid"]) .card {
+  background: rgb(255 255 255 / .80);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+}
+
+:root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .card {
+  background: rgb(30 32 38 / .78);
+}
+
+:root[data-window-translucent="true"]:not([data-glass="solid"]) .sum {
+  background: rgb(255 255 255 / .84);
+}
+
+:root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .sum {
+  background: rgb(32 34 40 / .84);
+}
+
+:root[data-window-translucent="true"][data-glass="solid"],
+:root[data-window-translucent="true"][data-glass="solid"] body {
+  background: var(--b1);
+}
+
+:root[data-window-translucent="true"][data-glass="solid"] .orbs {
+  background:
+    radial-gradient(60vmax 38vmax at 10% -6%, var(--o1), transparent 62%),
+    radial-gradient(48vmax 42vmax at 96% 18%, var(--o2), transparent 64%),
+    radial-gradient(70vmax 40vmax at 35% 112%, var(--o3), transparent 62%),
+    linear-gradient(160deg, var(--b1), var(--b2));
+}
+
+:root[data-window-translucent="true"][data-glass="solid"] .card,
+:root[data-window-translucent="true"][data-glass="solid"] .sum {
+  background: var(--content);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+:root[data-window-translucent="true"][data-glass="solid"] .glass,
+:root[data-window-translucent="true"][data-glass="solid"] .glass.strong {
+  background: rgb(var(--glass-rgb));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-window-translucent="true"]:not([data-glass="solid"]),
+  :root[data-window-translucent="true"]:not([data-glass="solid"]) body {
+    background: var(--b1);
+  }
+  :root[data-window-translucent="true"]:not([data-glass="solid"]) .orbs,
+  :root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .orbs {
+    background:
+      radial-gradient(60vmax 38vmax at 10% -6%, var(--o1), transparent 62%),
+      radial-gradient(48vmax 42vmax at 96% 18%, var(--o2), transparent 64%),
+      radial-gradient(70vmax 40vmax at 35% 112%, var(--o3), transparent 62%),
+      linear-gradient(160deg, var(--b1), var(--b2));
+  }
+  :root[data-window-translucent="true"]:not([data-glass="solid"]) .card,
+  :root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .card,
+  :root[data-window-translucent="true"]:not([data-glass="solid"]) .sum,
+  :root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .sum {
+    background: var(--content);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  :root[data-window-translucent="true"]:not([data-glass="solid"]) .glass,
+  :root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .glass,
+  :root[data-window-translucent="true"]:not([data-glass="solid"]) .glass.strong,
+  :root[data-window-translucent="true"][data-theme="dark"]:not([data-glass="solid"]) .glass.strong {
+    background: rgb(var(--glass-rgb));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
